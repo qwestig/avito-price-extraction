@@ -1,0 +1,28 @@
+# Данные и результаты никогда не добавляем в Git.
+*.csv
+*.csv.*
+*.tsv
+*.json
+*.jsonl
+*.zip
+*.tar*
+*.gz
+*.parquet
+*.npy
+*.npz
+*.pkl
+*.cbm
+data/
+output/
+catboost_info/
+
+# Локальное окружение и служебные файлы
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.vscode/
+.idea/
+.env*
