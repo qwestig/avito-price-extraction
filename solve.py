@@ -13,6 +13,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import normalize
 
 import baseline as base
+from offer_rules import compare_offers, refine_spelling, revise_score
+from service_rules import service_rate, service_score
 
 
 def clean(text):
@@ -567,10 +569,17 @@ def precise(c, z):
     return z.raw
 
 
-def select_prices(chats, refs, ratings, limits):
+def select_prices(chats, refs, ratings, limits, *, refine_services=True, refine_offers=True):
     """Отсекаем слабые варианты и учитываем повторные ставки и единицы измерения."""
     by_chat = [{} for _ in chats]
     for (i, z), p in zip(refs, ratings):
+        chat = chats[i]
+        if refine_offers or (refine_services and chat.vertical == 'Services'):
+            context = text_parts(chat, z)
+            if refine_services and chat.vertical == 'Services':
+                p = service_score(chat, z, p, context)
+            if refine_offers:
+                p = revise_score(chat, z, p, context)
         if p > 0.08 and (z.raw not in by_chat[i] or p > by_chat[i][z.raw][0]):
             by_chat[i][z.raw] = p, z
     thresholds = dict(zip(base.VERTICALS, limits))
@@ -613,7 +622,15 @@ def select_prices(chats, refs, ratings, limits):
                         and score >= ranked[0][1] - 0.18
                     ):
                         price = other
-        pred.append(precise(c, lookup[price][1]))
+        chosen = lookup[price][1]
+        if refine_offers:
+            chosen = compare_offers(c, chosen, lookup)
+        result = precise(c, chosen)
+        if refine_services and c.vertical == 'Services' and result == chosen.raw:
+            result = service_rate(c, chosen, text_parts(c, chosen))
+        if refine_offers:
+            result = refine_spelling(c, chosen, result)
+        pred.append(result)
     return pred
 
 
@@ -652,7 +669,8 @@ class PriceExtractor:
         # Хеширование не требует построения словаря по тестовым примерам.
         self.sparse = text_matrix(chats, self.refs)
 
-    def predict(self, train, test, baseline=False):
+    def predict(self, train, test, baseline=False, *, compare=False):
+        """В режиме сравнения используем одни и те же оценки моделей для V2, V3 и V4."""
         if np.any(train & test):
             raise ValueError('Пересечение обучающих и проверочных диалогов')
         tr, te = train[self.index], test[self.index]
@@ -675,12 +693,20 @@ class PriceExtractor:
                 for (i, z), score, lr_score in zip(refs, model_score, linear)
             ]
         )
-        return select_prices(rows, refs, 0.75 * revised + 0.25 * model_score, LIMITS)
+        ratings = 0.75 * revised + 0.25 * model_score
+        current = select_prices(rows, refs, ratings, LIMITS)
+        if compare:
+            v2 = select_prices(rows, refs, ratings, LIMITS, refine_services=False, refine_offers=False)
+            v3 = select_prices(rows, refs, ratings, LIMITS, refine_offers=False)
+            return v2, v3, current
+        return current
 
 
 def compare_folds(model, train, folds):
-    # Четыре части использовались для разработки, пятую отложили до выбора модели.
+    # Для V3 пятую часть тоже разбирали, поэтому она служит диагностикой.
     original = np.full(len(train), base.NONE, dtype=object)
+    v2 = original.copy()
+    v3 = original.copy()
     updated = original.copy()
     for k in range(5):
         print(f'Часть {k+1} из 5', flush=True)
@@ -688,11 +714,11 @@ def compare_folds(model, train, folds):
         test = folds == k
         idx = np.flatnonzero(test)
         original[idx] = model.predict(fit, test, baseline=True)
-        updated[idx] = model.predict(fit, test)
+        v2[idx], v3[idx], updated[idx] = model.predict(fit, test, compare=True)
     for label, mask in [('Четыре части вместе', folds != 4), ('Отложенная часть', folds == 4)]:
         idx = np.flatnonzero(mask[: len(train)])
         rows = [train[i] for i in idx]
-        for version, prices in [('v1', original), ('v2', updated)]:
+        for version, prices in [('v1', original), ('v2', v2), ('v3', v3), ('v4', updated)]:
             print(label, version)
             base.evaluate(rows, prices[idx])
 
@@ -738,7 +764,7 @@ def main():
     parser.add_argument(
         '--compare',
         action='store_true',
-        help='Дополнительно сравнить обе модели на val и групповых разбиениях train',
+        help='Сравнить V1–V4 на val и групповых разбиениях train',
     )
     args = parser.parse_args()
     for part in ('train', 'val', 'test'):
@@ -758,8 +784,15 @@ def main():
     if args.compare:
         print('Базовая модель на val.csv', flush=True)
         base.evaluate(val, model.predict(part == 0, part == 1, baseline=True))
-    print('Итоговая модель на val.csv', flush=True)
-    base.evaluate(val, model.predict(part == 0, part == 1))
+        v2, v3, current = model.predict(part == 0, part == 1, compare=True)
+        print('V2 на val.csv', flush=True)
+        base.evaluate(val, v2)
+        print('V3 на val.csv', flush=True)
+        base.evaluate(val, v3)
+    else:
+        current = model.predict(part == 0, part == 1)
+    print('V4 на val.csv', flush=True)
+    base.evaluate(val, current)
 
     print('Обучение на train + val и предсказание для test', flush=True)
     prices = model.predict(part < 2, part == 2)
