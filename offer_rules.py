@@ -1,7 +1,7 @@
 """Уточнение смысла и границ цен в недвижимости и услугах."""
 
 import re
-from baseline import DIGITS, RANGE, comparable, norm
+from candidates import DIGITS, RANGE, comparable, norm
 
 YEAR = re.compile(
     r'\b(?:до конца|в конце|в начале|до начала|в течение|летом|с начала|с середины|с конца)\s*$'

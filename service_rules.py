@@ -2,7 +2,7 @@
 
 import re
 
-from baseline import DIGITS, HIDDEN, RANGE, comparable, norm
+from candidates import DIGITS, HIDDEN, RANGE, comparable, norm
 
 
 BUDGET_QUESTION = re.compile(

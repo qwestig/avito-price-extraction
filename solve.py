@@ -1,4 +1,4 @@
-"""Обучение, локальная оценка и извлечение максимальной цены покупателя."""
+"""Обучение модели и подготовка answer.csv с ценами покупателей."""
 
 import argparse
 import csv
@@ -8,13 +8,17 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+from catboost import CatBoostClassifier
 from sklearn.feature_extraction import FeatureHasher
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import normalize
 
-import baseline as base
+import candidates as base
 from offer_rules import compare_offers, refine_spelling, revise_score
 from service_rules import service_rate, service_score
+
+MIN_PRICE_SCORES = {'Goods': 0.37, 'Transport': 0.40, 'Realty': 0.38, 'Services': 0.335}
+CATBOOST_SEEDS = (23, 71)
 
 
 def clean(text):
@@ -111,9 +115,22 @@ def text_matrix(chats, refs):
     return normalize(hasher.transform(text_features(chats[i], z) for i, z in refs))
 
 
-def text_fit(z, y, tr, te):
-    clf = LogisticRegression(solver='liblinear', C=18, dual=True, max_iter=150, random_state=312)
-    return clf.fit(z[tr], y[tr]).predict_proba(z[te])[:, 1]
+def catboost_scores(train_features, labels, test_features):
+    scores = np.zeros(len(test_features))
+    for seed in CATBOOST_SEEDS:
+        model = CatBoostClassifier(
+            iterations=500,
+            depth=6,
+            learning_rate=0.080,
+            l2_leaf_reg=3.0,
+            random_seed=seed,
+            verbose=False,
+            allow_writing_files=False,
+            thread_count=6,
+        )
+        model.fit(train_features, labels)
+        scores += model.predict_proba(test_features)[:, 1] / len(CATBOOST_SEEDS)
+    return scores
 
 
 def amount(span):
@@ -569,23 +586,20 @@ def precise(c, z):
     return z.raw
 
 
-def select_prices(chats, refs, ratings, limits, *, refine_services=True, refine_offers=True):
+def select_prices(chats, refs, ratings):
     """Отсекаем слабые варианты и учитываем повторные ставки и единицы измерения."""
     by_chat = [{} for _ in chats]
     for (i, z), p in zip(refs, ratings):
         chat = chats[i]
-        if refine_offers or (refine_services and chat.vertical == 'Services'):
-            context = text_parts(chat, z)
-            if refine_services and chat.vertical == 'Services':
-                p = service_score(chat, z, p, context)
-            if refine_offers:
-                p = revise_score(chat, z, p, context)
+        context = text_parts(chat, z)
+        if chat.vertical == 'Services':
+            p = service_score(chat, z, p, context)
+        p = revise_score(chat, z, p, context)
         if p > 0.08 and (z.raw not in by_chat[i] or p > by_chat[i][z.raw][0]):
             by_chat[i][z.raw] = p, z
-    thresholds = dict(zip(base.VERTICALS, limits))
     pred = []
     for c, lookup in zip(chats, by_chat):
-        threshold = thresholds[c.vertical]
+        threshold = MIN_PRICE_SCORES[c.vertical]
         if not lookup or max(x[0] for x in lookup.values()) < threshold:
             pred.append(base.NONE)
             continue
@@ -622,105 +636,40 @@ def select_prices(chats, refs, ratings, limits, *, refine_services=True, refine_
                         and score >= ranked[0][1] - 0.18
                     ):
                         price = other
-        chosen = lookup[price][1]
-        if refine_offers:
-            chosen = compare_offers(c, chosen, lookup)
+        chosen = compare_offers(c, lookup[price][1], lookup)
         result = precise(c, chosen)
-        if refine_services and c.vertical == 'Services' and result == chosen.raw:
+        if c.vertical == 'Services' and result == chosen.raw:
             result = service_rate(c, chosen, text_parts(c, chosen))
-        if refine_offers:
-            result = refine_spelling(c, chosen, result)
-        pred.append(result)
+        pred.append(refine_spelling(c, chosen, result))
     return pred
 
 
-SEEDS = (23, 71)
-LIMITS = (0.37, 0.40, 0.38, 0.335)
+def predict_prices(training_chats, test_chats):
+    chats = training_chats + test_chats
+    refs, basic_features, labels = base.dataset(chats)
+    n_train = len(training_chats)
+    train_mask = np.fromiter((i < n_train for i, _ in refs), dtype=bool, count=len(refs))
+    test_refs = [(i - n_train, span) for i, span in refs if i >= n_train]
+    if not test_refs:
+        return [base.NONE] * len(test_chats)
 
+    features = np.hstack((basic_features, extra_matrix(chats, refs)))
+    cat = catboost_scores(features[train_mask], labels[train_mask], features[~train_mask])
 
-def build_groups(chats):
-    """Объединяем строки с общими chat_id или идентичными диалогами."""
-    from sklearn.model_selection import GroupKFold
-
-    groups = {}
-
-    def parent(key):
-        if groups.setdefault(key, key) != key:
-            groups[key] = parent(groups[key])
-        return groups[key]
-
-    for chat in chats:
-        groups[parent(chat.chat_id)] = parent(str(chat.messages))
-    ids = [parent(c.chat_id) for c in chats]
-    fold = np.empty(len(chats), dtype=int)
-    for k, (_, idx) in enumerate(GroupKFold(n_splits=5).split(chats, groups=ids)):
-        fold[idx] = k
-    return fold
-
-
-class PriceExtractor:
-    """Общие данные для обучения нескольких моделей с разными разбиениями."""
-
-    def __init__(self, chats):
-        self.chats = chats
-        self.refs, self.basic, self.y = base.dataset(chats)
-        self.index = np.asarray([i for i, _ in self.refs])
-        self.features = np.hstack((self.basic, extra_matrix(chats, self.refs)))
-        # Хеширование не требует построения словаря по тестовым примерам.
-        self.sparse = text_matrix(chats, self.refs)
-
-    def predict(self, train, test, baseline=False, *, compare=False):
-        """В режиме сравнения используем одни и те же оценки моделей для V2, V3 и V4."""
-        if np.any(train & test):
-            raise ValueError('Пересечение обучающих и проверочных диалогов')
-        tr, te = train[self.index], test[self.index]
-        test_indices = np.flatnonzero(test)
-        rows = [self.chats[i] for i in test_indices]
-        local_index = np.cumsum(test) - 1
-        refs = [(local_index[i], z) for i, z in self.refs if test[i]]
-        if baseline:
-            prob = base.predict(
-                (None, self.basic[tr], self.y[tr]), (refs, self.basic[te], None), [23, 71, 139, 257, 521]
-            )
-            return base.choose(base.rank(rows, refs, prob), rows)
-        cat = base.predict((None, self.features[tr], self.y[tr]), (refs, self.features[te], None), SEEDS)
-        linear = text_fit(self.sparse, self.y, tr, te)
-        model_score = 0.6 * cat + 0.4 * linear
-        # Сохраняем часть исходной оценки даже при срабатывании правил.
-        revised = np.array(
-            [
-                contextual(rows[i], z, score, lr_score)
-                for (i, z), score, lr_score in zip(refs, model_score, linear)
-            ]
-        )
-        ratings = 0.75 * revised + 0.25 * model_score
-        current = select_prices(rows, refs, ratings, LIMITS)
-        if compare:
-            v2 = select_prices(rows, refs, ratings, LIMITS, refine_services=False, refine_offers=False)
-            v3 = select_prices(rows, refs, ratings, LIMITS, refine_offers=False)
-            return v2, v3, current
-        return current
-
-
-def compare_folds(model, train, folds):
-    # Для V3 пятую часть тоже разбирали, поэтому она служит диагностикой.
-    original = np.full(len(train), base.NONE, dtype=object)
-    v2 = original.copy()
-    v3 = original.copy()
-    updated = original.copy()
-    for k in range(5):
-        print(f'Часть {k+1} из 5', flush=True)
-        fit = (folds >= 0) & (folds != 4) & (folds != k)
-        test = folds == k
-        idx = np.flatnonzero(test)
-        original[idx] = model.predict(fit, test, baseline=True)
-        v2[idx], v3[idx], updated[idx] = model.predict(fit, test, compare=True)
-    for label, mask in [('Четыре части вместе', folds != 4), ('Отложенная часть', folds == 4)]:
-        idx = np.flatnonzero(mask[: len(train)])
-        rows = [train[i] for i in idx]
-        for version, prices in [('v1', original), ('v2', v2), ('v3', v3), ('v4', updated)]:
-            print(label, version)
-            base.evaluate(rows, prices[idx])
+    # Хеширование не требует построения словаря по тестовым примерам.
+    sparse = text_matrix(chats, refs)
+    text_model = LogisticRegression(solver='liblinear', C=18, dual=True, max_iter=150, random_state=312)
+    text_model.fit(sparse[train_mask], labels[train_mask])
+    linear = text_model.predict_proba(sparse[~train_mask])[:, 1]
+    model_score = 0.6 * cat + 0.4 * linear
+    revised = np.array(
+        [
+            contextual(test_chats[i], span, score, lr)
+            for (i, span), score, lr in zip(test_refs, model_score, linear)
+        ]
+    )
+    # Сохраняем часть исходной оценки даже при срабатывании правил.
+    return select_prices(test_chats, test_refs, 0.75 * revised + 0.25 * model_score)
 
 
 def write_csv(path, chats, prices):
@@ -761,11 +710,6 @@ def main():
         default=Path('data'),
         help='Каталог с train.csv, val.csv и test.csv (по умолчанию data/)',
     )
-    parser.add_argument(
-        '--compare',
-        action='store_true',
-        help='Сравнить V1–V4 на val и групповых разбиениях train',
-    )
     args = parser.parse_args()
     for part in ('train', 'val', 'test'):
         path = args.data_dir / f'{part}.csv'
@@ -774,34 +718,9 @@ def main():
 
     train, val, test = (base.load(args.data_dir, part) for part in ('train', 'val', 'test'))
     print(f'Диалогов: train={len(train)}, val={len(val)}, test={len(test)}', flush=True)
-    model = PriceExtractor(train + val + test)
-    part = np.repeat([0, 1, 2], [len(train), len(val), len(test)])
-    # Для каждого диалога отдельно проверяем, выделилось ли точное написание цели.
-    val_candidates = np.unique(model.index[model.y & (part[model.index] == 1)])
-    total = sum(chat.target != base.NONE for chat in val)
-    print(f'Цена среди кандидатов на val: {len(val_candidates)} из {total}', flush=True)
-
-    if args.compare:
-        print('Базовая модель на val.csv', flush=True)
-        base.evaluate(val, model.predict(part == 0, part == 1, baseline=True))
-        v2, v3, current = model.predict(part == 0, part == 1, compare=True)
-        print('V2 на val.csv', flush=True)
-        base.evaluate(val, v2)
-        print('V3 на val.csv', flush=True)
-        base.evaluate(val, v3)
-    else:
-        current = model.predict(part == 0, part == 1)
-    print('V4 на val.csv', flush=True)
-    base.evaluate(val, current)
-
     print('Обучение на train + val и предсказание для test', flush=True)
-    prices = model.predict(part < 2, part == 2)
+    prices = predict_prices(train + val, test)
     write_csv(Path('answer.csv'), test, prices)
-
-    if args.compare:
-        folds = np.full(len(part), -1)
-        folds[part == 0] = build_groups(train)
-        compare_folds(model, train, folds)
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-"""Базовая модель, выделение кандидатов, правила и метрика точного совпадения."""
+"""Выделение возможных цен, признаки и общие правила отбора."""
 
 import csv
 import json
@@ -7,7 +7,6 @@ from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
-from catboost import CatBoostClassifier
 
 VERTICALS = ('Goods', 'Transport', 'Realty', 'Services')
 NONE = 'NONE'
@@ -438,26 +437,6 @@ def dataset(chats):
     return provenance, np.asarray(features, dtype=np.float32), np.asarray(labels)
 
 
-def predict(train, sample, seeds):
-    _, x, y = train
-    refs, z, _ = sample
-    scores = np.zeros(len(refs))
-    for seed in seeds:
-        model = CatBoostClassifier(
-            iterations=500,
-            depth=6,
-            learning_rate=0.080,
-            l2_leaf_reg=3.0,
-            random_seed=seed,
-            verbose=False,
-            allow_writing_files=False,
-            thread_count=6,
-        )
-        model.fit(x, y)
-        scores += model.predict_proba(z)[:, 1] / len(seeds)
-    return scores
-
-
 def adjust(chat, span, score):
     """Учитываем локальные отказы, явные бюджеты, предложения и верх диапазона."""
     msg = chat.messages[span.index]['text']
@@ -733,7 +712,7 @@ def order(table, vertical):
         return ranking
     best, largest = 0, value
     for j, (raw, score) in enumerate(ranking[1:], 1):
-        if score < max(LIMITS[vertical], confidence - 0.29):
+        if score < max(0.45, confidence - 0.29):
             break
         other = comparable(raw)
         if not other:
@@ -747,37 +726,3 @@ def order(table, vertical):
     if best:
         ranking.insert(0, ranking.pop(best))
     return ranking
-
-
-def rank(chats, refs, scores):
-    results = [dict() for _ in chats]
-    for (idx, span), score in zip(refs, scores):
-        score = adjust(chats[idx], span, score)
-        table = results[idx]
-        table[span.raw] = max(score, table.get(span.raw, 0))
-    return [order(d, c.vertical) for d, c in zip(results, chats)]
-
-
-LIMITS = dict(Goods=0.45, Transport=0.45, Realty=0.45, Services=0.32)
-
-
-def choose(ranking, chats):
-    return [
-        best[0][0] if best and best[0][1] >= LIMITS[c.vertical] else NONE for best, c in zip(ranking, chats)
-    ]
-
-
-def evaluate(chats, preds):
-    """Усредняем F1 по категориям. Пара NONE/NONE не входит ни в один счётчик."""
-    if len(chats) != len(preds):
-        raise ValueError('Число предсказаний не совпадает с числом диалогов')
-    metrics = []
-    for v in VERTICALS:
-        pairs = [(r.target, p) for r, p in zip(chats, preds) if r.vertical == v]
-        t = sum(a != NONE for a, _ in pairs)
-        p = sum(b != NONE for _, b in pairs)
-        c = sum(a == b != NONE for a, b in pairs)
-        metrics.append(2 * c / (p + t) if p + t else 0.0)
-        print(f'{v:10s} P={p:3d} T={t:3d} C={c:3d} F1={metrics[-1]:.5f}')
-    print(f'Macro-F1 = {np.mean(metrics):.6f}')
-    return float(np.mean(metrics))
